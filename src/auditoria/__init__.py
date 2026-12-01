@@ -1,0 +1,1 @@
+"""Trilha de auditoria append-only e consulta com acesso controlado."""

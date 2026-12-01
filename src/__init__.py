@@ -1,0 +1,1 @@
+"""Cartório Digital — protótipo didático, dados 100% sintéticos."""

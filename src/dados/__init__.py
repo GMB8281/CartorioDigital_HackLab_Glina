@@ -1,0 +1,1 @@
+"""Sementes sintéticas: jurisdições, famílias, contas e mercado."""

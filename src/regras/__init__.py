@@ -1,0 +1,1 @@
+"""Regras sucessórias fictícias, versionadas e declarativas."""

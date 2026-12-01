@@ -1,0 +1,1 @@
+"""Núcleo: erros, utilitários, estados e modelos de domínio."""

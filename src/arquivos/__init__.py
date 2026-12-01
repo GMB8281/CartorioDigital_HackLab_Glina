@@ -1,0 +1,1 @@
+"""Arquivos: persistência atômica, cofre de documentos fictícios e exportações."""

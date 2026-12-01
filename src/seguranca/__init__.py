@@ -1,0 +1,1 @@
+"""Autorização: papéis, matriz de permissões e segregação de funções."""

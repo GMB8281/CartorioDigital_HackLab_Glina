@@ -1,0 +1,1 @@
+"""Serviços (casos de uso) orquestrados pela fachada Cartorio."""
