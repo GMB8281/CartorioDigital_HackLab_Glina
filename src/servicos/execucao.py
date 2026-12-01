@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from src.nucleo.erros import ErroMercado, ErroRegraNegocio
-from src.nucleo.estados import EstadoCaso, EstadoConta, EstadoPleito, TERMINAIS_PLEITO
+from src.nucleo.estados import (
+    TRANSICOES_CONTA, EstadoCaso, EstadoConta, EstadoPleito, TERMINAIS_PLEITO, pode,
+)
 from src.nucleo.modelos import Conta, Execucao
 from src.nucleo.utilitarios import ZERO, dinheiro, hash_estrutura, novo_id, q2
 from src.regras.motor import avaliar
@@ -13,6 +15,18 @@ class ServicoExecucao:
     def __init__(self, ctx):
         self.ctx = ctx
 
+    # ---------- base de cálculo ----------
+    def _posicao_original(self, conta):
+        """Posição antes de qualquer execução = saldo atual + já executado nesta conta.
+
+        Evita que o 2º beneficiário receba percentual sobre um saldo já reduzido
+        pelo 1º (cada pleito tem direito a % da posição ORIGINAL).
+        """
+        executado = sum(
+            (e.quantidade for e in self.ctx.repo.execucoes if e.conta_id == conta.id), ZERO
+        )
+        return q2(conta.quantidade + executado)
+
     # ---------- escolha ----------
     def escolher_saida(self, ator, pleito_id, tipo):
         self.ctx.guarda.exigir_papel(ator, "pleito.escolher_saida")
@@ -22,9 +36,9 @@ class ServicoExecucao:
             raise ErroRegraNegocio(f"Pleito em {pleito.estado}: escolha só após parecer APROVADO")
         regra = self.ctx.servicos["decisao"].regra_efetiva(pleito)
         if tipo not in regra["saidas_permitidas"]:
+            campo = "permite_resgate" if tipo == "RESGATE" else "permite_portabilidade"
             raise ErroRegraNegocio(
-                f"Saída {tipo} vedada pela regra efetiva "
-                f"({regra['origens'].get('permite_resgate' if tipo == 'RESGATE' else 'permite_portabilidade')}). "
+                f"Saída {tipo} vedada pela regra efetiva ({regra['origens'].get(campo)}). "
                 f"Permitidas: {', '.join(regra['saidas_permitidas'])}"
             )
         simulacao = self.calcular(pleito, tipo)
@@ -42,13 +56,12 @@ class ServicoExecucao:
                                    "penalidade_estimada": str(simulacao["penalidade"])})
         return documento
 
-    # ---------- cálculo (puro) ----------
+    # ---------- cálculo (puro, não muta nada) ----------
     def calcular(self, pleito, tipo) -> dict:
         repo = self.ctx.repo
         conta = repo.conta(pleito.conta_id)
-        decisao = self.ctx.servicos["decisao"]
-        regra = decisao.regra_efetiva(pleito)
-        quantidade = q2(conta.quantidade * pleito.percentual / 100)
+        regra = self.ctx.servicos["decisao"].regra_efetiva(pleito)
+        quantidade = q2(self._posicao_original(conta) * pleito.percentual / 100)
         cotacao = self.ctx.mercado.cotar(conta, quantidade)
         bruto = cotacao["bruto"]
         contexto = {
@@ -63,10 +76,12 @@ class ServicoExecucao:
             taxa = q2(bruto * regra["taxa_mercado_percentual"] / 100)
             liquido = q2(bruto - penalidade["valor"] - taxa)
         else:
-            penalidade = {"valor": ZERO, "modo": "ISENTA", "formula": "portabilidade mantém a posição",
-                          "memoria": [], "clausula": regra["origens"].get("permite_portabilidade", "n/d"),
-                          "explicacao": "Portabilidade não é saída antecipada: não há penalidade.",
-                          "variaveis": {k: str(v) for k, v in contexto.items()}}
+            penalidade = {
+                "valor": ZERO, "modo": "ISENTA", "formula": "portabilidade mantém a posição",
+                "memoria": [], "clausula": regra["origens"].get("permite_portabilidade", "n/d"),
+                "explicacao": "Portabilidade não é saída antecipada: não há penalidade.",
+                "variaveis": {chave: str(valor) for chave, valor in contexto.items()},
+            }
             taxa = q2(bruto * regra["taxa_portabilidade_percentual"] / 100)
             liquido = q2(bruto - taxa)
             avisos.append("Valor líquido é referência da posição transferida, não caixa recebido.")
@@ -94,7 +109,10 @@ class ServicoExecucao:
         self.ctx.guarda.exigir_segregacao_execucao(ator, pleito)
         conta = repo.conta(pleito.conta_id)
         caso = repo.caso(pleito.caso_id)
-        chave = chave or f"EXEC:{pleito.id}:{pleito.escolha}:{pleito.parecer.versao if pleito.parecer else 0}"
+        chave = chave or (
+            f"EXEC:{pleito.id}:{pleito.escolha}:"
+            f"{pleito.parecer.versao if pleito.parecer else 0}"
+        )
         payload = hash_estrutura({"pleito": pleito.id, "saida": pleito.escolha, "conta": conta.id})
 
         existente = repo.buscar_idempotente(chave)
@@ -110,6 +128,7 @@ class ServicoExecucao:
         decisao = self.ctx.servicos["decisao"]
         regra = decisao.regra_efetiva(pleito)
         parecer_fresco = avaliar(decisao.fatos(pleito), regra)
+        quantidade_devida = q2(self._posicao_original(conta) * pleito.percentual / 100)
         falhas = []
         if pleito.estado not in (EstadoPleito.APROVADO, EstadoPleito.EM_EXECUCAO):
             falhas.append(f"estado do pleito é {pleito.estado}")
@@ -125,6 +144,8 @@ class ServicoExecucao:
                   if d.tipo == "TERMO_ESCOLHA" and d.autenticidade == "VERIFICADA"]
         if not termos:
             falhas.append("termo de escolha não conferido")
+        if quantidade_devida > conta.quantidade:
+            falhas.append(f"saldo insuficiente: devido {quantidade_devida}, disponível {conta.quantidade}")
         if parecer_fresco.resultado != "APROVADO":
             falhas.append(parecer_fresco.justificativa)
         if falhas:
@@ -154,12 +175,13 @@ class ServicoExecucao:
             id=novo_id("EXE"), pleito_id=pleito.id, conta_id=conta.id, tipo=pleito.escolha,
             instante=self.ctx.agora(), operador_id=ator.id, quantidade=simulacao["quantidade"],
             valor_bruto=simulacao["valor_bruto"], penalidade=simulacao["penalidade"],
-            taxa=simulacao["taxa"], valor_liquido=simulacao["valor_liquido"], destino=simulacao["destino"],
-            chave_idempotencia=chave, conta_destino_id=conta_destino.id if conta_destino else None,
+            taxa=simulacao["taxa"], valor_liquido=simulacao["valor_liquido"],
+            destino=simulacao["destino"], chave_idempotencia=chave,
+            conta_destino_id=conta_destino.id if conta_destino else None,
             detalhes={
                 "penalidade": simulacao["penalidade_detalhe"],
-                "fills": [{**f, "preco": str(f["preco"]), "quantidade": str(f["quantidade"])}
-                          for f in simulacao["cotacao"]["fills"]],
+                "fills": [{**fill, "preco": str(fill["preco"]), "quantidade": str(fill["quantidade"])}
+                          for fill in simulacao["cotacao"]["fills"]],
                 "versoes_regra": dict(pleito.versoes_regra),
                 "clausulas": regra["origens"], "avisos": simulacao["avisos"],
                 "parecer_versao": pleito.parecer.versao,
@@ -216,11 +238,9 @@ class ServicoExecucao:
                 self.ctx.transicionar_caso(caso, EstadoCaso.PARCIALMENTE_EXECUTADO, ator,
                                            "CASO_PARCIALMENTE_EXECUTADO")
         alvo = EstadoConta.LIQUIDADA if conta.quantidade <= ZERO else EstadoConta.EM_SUCESSAO
-        if conta.estado != alvo and self.ctx.pode_pleito is not None:
-            from src.nucleo.estados import TRANSICOES_CONTA, pode
-            if pode(TRANSICOES_CONTA, conta.estado, alvo):
-                self.ctx.transicionar_conta(conta, alvo, ator, "CONTA_ATUALIZADA_POS_EXECUCAO",
-                                            {"quantidade_restante": str(conta.quantidade)})
+        if conta.estado != alvo and pode(TRANSICOES_CONTA, conta.estado, alvo):
+            self.ctx.transicionar_conta(conta, alvo, ator, "CONTA_ATUALIZADA_POS_EXECUCAO",
+                                        {"quantidade_restante": str(conta.quantidade)})
         if conta.quantidade > ZERO:
             self.ctx.auditar("RESIDUAL_PENDENTE_HUMANO", ator, conta_id=conta.id, caso_id=caso.id,
                              detalhes={"quantidade": str(conta.quantidade),

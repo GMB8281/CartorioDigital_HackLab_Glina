@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 
-from src.nucleo.erros import ErroConcorrencia, ErroRegraNegocio
+from src.nucleo.erros import ErroCartorio, ErroConcorrencia, ErroRegraNegocio
 from src.nucleo.estados import EstadoCaso
 from src.nucleo.modelos import (
     Caso, Confirmacao, Conta, Contestacao, Documento, Execucao, Indicacao, ItemParecer,
@@ -21,6 +21,11 @@ MODELOS = {
         ItemParecer, Parecer, Pleito, Caso, Execucao, Oferta, Notificacao, RegistroIdempotencia,
     )
 }
+
+
+def registrar_modelo(classe) -> None:
+    """Permite que outros módulos (trilha, repositório) participem do codec."""
+    MODELOS[classe.__name__] = classe
 
 
 def codificar(objeto):
@@ -42,7 +47,9 @@ def decodificar(dado):
         if "__decimal__" in dado:
             return Decimal(dado["__decimal__"])
         if "__tipo__" in dado:
-            classe = MODELOS[dado["__tipo__"]]
+            classe = MODELOS.get(dado["__tipo__"])
+            if classe is None:
+                raise ErroCartorio(f"Tipo desconhecido no arquivo de estado: {dado['__tipo__']}")
             nomes = {f.name for f in fields(classe)}
             return classe(**{k: decodificar(v) for k, v in dado.items() if k in nomes})
         return {chave: decodificar(valor) for chave, valor in dado.items()}
@@ -108,6 +115,9 @@ class Repositorio:
         registro = RegistroIdempotencia(chave, operacao, resultado_id, instante, hash_requisicao)
         self.idempotencia.append(registro)
         return registro
+
+
+registrar_modelo(Repositorio)
 
 
 def salvar(repo: Repositorio, caminho: str) -> str:

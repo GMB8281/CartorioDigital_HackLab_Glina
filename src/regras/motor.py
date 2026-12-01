@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from src.nucleo.estados import EstadoPleito
-from src.nucleo.utilitarios import CEM, ZERO, de_iso, q2
+from src.nucleo.utilitarios import CEM, de_iso, q2
 
 RESULTADO_ESTADO = {
     "APROVADO": EstadoPleito.APROVADO,
@@ -26,36 +26,47 @@ def clausula_de(regra: dict, campo: str) -> str:
 
 
 def consolidar(estrutura: dict, beneficiario: dict) -> dict:
-    """Regra efetiva = país da estrutura ⊕ país do beneficiário, com origem por campo."""
+    """Regra efetiva = país da estrutura ⊕ país do beneficiário, com origem por campo.
+
+    MAIS_RESTRITIVA:
+      · max → confirmações, prazo, maioridade, limiar, taxas
+      · ou  → revisão humana, bloqueio de recebimento, representante local
+      · e   → saídas permitidas (só vale se AMBOS permitirem)
+    """
     politica = estrutura["politica_conflito"]
     origens: dict[str, str] = {}
 
     def escolher(campo, valor_a, valor_b, criterio):
         if politica == "PREVALECE_ESTRUTURA":
-            origens[campo] = clausula_de(estrutura, campo)
-            return valor_a
-        if politica == "PREVALECE_BENEFICIARIO":
-            origens[campo] = clausula_de(beneficiario, campo)
-            return valor_b
-        if criterio == "max":
-            venceu_a = valor_a >= valor_b
+            valor, fonte = valor_a, estrutura
+        elif politica == "PREVALECE_BENEFICIARIO":
+            valor, fonte = valor_b, beneficiario
+        elif criterio == "max":
+            valor = max(valor_a, valor_b)
+            fonte = estrutura if valor_a >= valor_b else beneficiario
         elif criterio == "ou":
-            venceu_a = bool(valor_a) or not valor_b
-        else:  # "e"
-            venceu_a = bool(valor_a) and not valor_b
-       origens[campo] = clausula_de(estrutura if venceu_a else beneficiario, campo)
-        return valor_a if venceu_a else valor_b
+            valor = bool(valor_a) or bool(valor_b)
+            fonte = estrutura if valor_a else beneficiario
+        else:  # "e": ambos precisam permitir; a origem é quem restringe
+            valor = bool(valor_a) and bool(valor_b)
+            fonte = estrutura if not valor_a else beneficiario
+        origens[campo] = clausula_de(fonte, campo)
+        return valor
 
-    docs = sorted(set(estrutura["documentos_obrigatorios"]) | set(beneficiario["documentos_obrigatorios"]))
-    origens["documentos_obrigatorios"] = " + ".join(
-        [clausula_de(estrutura, "documentos_obrigatorios"), clausula_de(beneficiario, "documentos_obrigatorios")]
+    documentos = sorted(
+        set(estrutura["documentos_obrigatorios"]) | set(beneficiario["documentos_obrigatorios"])
     )
+    origens["documentos_obrigatorios"] = " + ".join([
+        clausula_de(estrutura, "documentos_obrigatorios"),
+        clausula_de(beneficiario, "documentos_obrigatorios"),
+    ])
+
     efetiva = {
         "estrutura": estrutura["codigo"],
         "beneficiario": beneficiario["codigo"],
         "politica_conflito": politica,
         "versoes": {"estrutura": estrutura["versao"], "beneficiario": beneficiario["versao"]},
-        "documentos_obrigatorios": docs,
+        "documentos_obrigatorios": documentos,
         "confirmacoes_independentes": escolher(
             "confirmacoes_independentes", estrutura["confirmacoes_independentes"],
             beneficiario["confirmacoes_independentes"], "max"),
@@ -69,7 +80,8 @@ def consolidar(estrutura: dict, beneficiario: dict) -> dict:
             "permite_portabilidade", estrutura["permite_portabilidade"],
             beneficiario["permite_portabilidade"], "e"),
         "permite_resgate": escolher(
-            "permite_resgate", estrutura["permite_resgate"], beneficiario["permite_resgate"], "e"),
+            "permite_resgate", estrutura["permite_resgate"],
+            beneficiario["permite_resgate"], "e"),
         "bloqueia_recebimento_direto": escolher(
             "bloqueia_recebimento_direto", estrutura["bloqueia_recebimento_direto"],
             beneficiario["bloqueia_recebimento_direto"], "ou"),
@@ -77,9 +89,11 @@ def consolidar(estrutura: dict, beneficiario: dict) -> dict:
             "exige_representante_local", estrutura["exige_representante_local"],
             beneficiario["exige_representante_local"], "ou"),
         "idade_maioridade": escolher(
-            "idade_maioridade", estrutura["idade_maioridade"], beneficiario["idade_maioridade"], "max"),
+            "idade_maioridade", estrutura["idade_maioridade"],
+            beneficiario["idade_maioridade"], "max"),
         "limiar_biometria": escolher(
-            "limiar_biometria", estrutura["limiar_biometria"], beneficiario["limiar_biometria"], "max"),
+            "limiar_biometria", estrutura["limiar_biometria"],
+            beneficiario["limiar_biometria"], "max"),
         "taxa_mercado_percentual": escolher(
             "taxa_mercado_percentual", estrutura["taxa_mercado_percentual"],
             beneficiario["taxa_mercado_percentual"], "max"),
@@ -104,8 +118,8 @@ def consolidar(estrutura: dict, beneficiario: dict) -> dict:
         ) if ok
     ]
     efetiva["clausulas"] = [
-        dict(c, jurisdicao=regra["codigo"])
-        for regra in (estrutura, beneficiario) for c in regra.get("clausulas", [])
+        dict(clausula, jurisdicao=regra["codigo"])
+        for regra in (estrutura, beneficiario) for clausula in regra.get("clausulas", [])
     ]
     return efetiva
 
@@ -130,7 +144,8 @@ class Fatos:
     termo_guardiao_autenticado: bool = False
 
 
-def avaliar(fatos: Fatos, regra: dict) -> "ParecerLike":
+def avaliar(fatos: Fatos, regra: dict):
+    """Gera o parecer: cada item aponta a cláusula fictícia que o sustenta."""
     from src.nucleo.modelos import ItemParecer, Parecer  # import local: evita ciclo
 
     origens = regra["origens"]
@@ -188,8 +203,8 @@ def avaliar(fatos: Fatos, regra: dict) -> "ParecerLike":
         if regra["bloqueia_recebimento_direto"] else "recebimento direto permitido",
         bloqueante=False)
 
-    pendentes = [i for i in itens if i.bloqueante and not i.cumprido]
-    codigos = {i.codigo for i in pendentes}
+    pendentes = [item for item in itens if item.bloqueante and not item.cumprido]
+    codigos = {item.codigo for item in pendentes}
 
     if codigos & {"IND-VIG", "PCT-100", "EVENTO-VALIDO", "CONT-PROC"}:
         resultado = "NEGADO"

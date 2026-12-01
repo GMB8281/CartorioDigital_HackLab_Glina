@@ -5,9 +5,10 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from src.arquivos import persistencia
 from src.arquivos.persistencia import codificar, decodificar
 from src.nucleo.erros import ErroCartorio
-from src.nucleo.utilitarios import hash_texto
+from src.nucleo.utilitarios import hash_texto, iso
 
 CAMPOS_PROIBIDOS = (
     "senha", "token", "sessao", "session", "cpf", "rg", "biometria", "conteudo",
@@ -34,6 +35,9 @@ class RegistroAuditoria:
     hash: str = ""
 
 
+persistencia.registrar_modelo(RegistroAuditoria)
+
+
 class Trilha:
     def __init__(self, caminho: str, relogio):
         self.caminho = caminho
@@ -50,8 +54,6 @@ class Trilha:
     def registrar(self, acao, ator_id, papel, *, conta_id="", caso_id="", pleito_id="",
                   estado_anterior="", estado_novo="", versao_regra="",
                   chave_idempotencia="", detalhes=None) -> RegistroAuditoria:
-        from src.nucleo.utilitarios import iso
-
         detalhes = dict(detalhes or {})
         for chave in detalhes:
             if any(proibido in str(chave).lower() for proibido in CAMPOS_PROIBIDOS):

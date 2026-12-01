@@ -1,0 +1,12 @@
+__pycache__
+data
+src/__pycache__
+src/arquivos/__pycache__
+src/auditoria/__pycache__
+src/dados/__pycache__
+src/menu/__pycache__
+src/nucleo/__pycache__
+src/regras/__pycache__
+src/seguranca/__pycache__
+src/servicos/__pycache__
+src/testes/__pycache__
